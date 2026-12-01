@@ -3,9 +3,11 @@
 Atendimento, carrinho, cobrança Pix e confirmação de pagamento pelo WhatsApp, feitos por
 agentes de IA rodando na sua própria VPS.
 
-> **Estado:** os scripts do Pix e do webhook foram extraídos de uma loja em funcionamento em
-> Ubuntu 26.04, mas a instalação do zero por este repositório (Docker Swarm + Traefik +
-> AstraCalls) ainda não foi validada. Teste numa VPS limpa antes de usar com clientes.
+> **Estado:** a instalação do zero pelo comando abaixo foi validada em 01/12/2026 numa VPS
+> limpa com Ubuntu 26.04 (Docker Swarm, Traefik com HTTPS, AstraCalls e o receptor do
+> webhook, com entrega assinada conferida). O `montar-loja.md` e o fluxo completo com
+> OpenBot, WhatsApp e Asaas reais ainda não foram validados a partir deste repositório:
+> teste antes de usar com clientes.
 
 ## O que você precisa
 
