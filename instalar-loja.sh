@@ -496,10 +496,25 @@ cat > /usr/local/bin/loja-chave-asaas <<'CMDEOF'
 set -euo pipefail
 [ "$(id -u)" = "0" ] || { echo "rode com sudo"; exit 1; }
 read -r -s -p "Cole a chave de API do Asaas e aperte Enter (nao aparece na tela): " K </dev/tty; echo
-[ -n "$K" ] || { echo "vazio, nada salvo"; exit 1; }
+[ -n "$K" ] || { echo "❌ Nada foi colado. Nenhuma chave salva."; exit 1; }
+case "$K" in whsec_*)
+  echo "❌ Isso e o segredo do webhook do OpenBot (whsec_...), nao a chave do Asaas."
+  echo "   A chave de API do Asaas comeca com \$aact_ e fica no painel do Asaas, em Integracoes."
+  echo "   Nada foi salvo. Rode de novo: sudo loja-chave-asaas"; exit 1;;
+esac
 umask 077; printf '%s' "$K" > /var/lib/openbot/.asaas/key
 chown openbot:openbot /var/lib/openbot/.asaas/key; chmod 600 /var/lib/openbot/.asaas/key
-echo "Chave salva. Teste:"; sudo -u openbot -H /var/lib/openbot/bin/pix status teste-instalacao
+echo "Conferindo a chave no Asaas..."
+R="$(sudo -u openbot -H /var/lib/openbot/bin/pix status teste-instalacao 2>&1 || true)"
+if echo "$R" | grep -q '"status"'; then
+  echo "✅ Chave verificada: o Asaas aceitou a chave e a conexao esta funcionando."
+  echo "   Pode seguir para o proximo passo."
+else
+  MOTIVO="$(echo "$R" | python3 -c 'import sys,json; d=json.load(sys.stdin); print(d.get("detalhe") or d.get("erro") or "")' 2>/dev/null || true)"
+  echo "❌ Chave recusada pelo Asaas: ${MOTIVO:-$R}"
+  echo "   Confira se copiou a chave inteira (ela comeca com \$aact_) e rode de novo: sudo loja-chave-asaas"
+  exit 1
+fi
 CMDEOF
 cat > /usr/local/bin/loja-webhook-openbot <<'CMDEOF'
 #!/usr/bin/env bash
@@ -515,8 +530,17 @@ printf '%s\n' "$U" > /var/lib/openbot/.asaas/openbot_url
 printf '%s' "$S" > /var/lib/openbot/.asaas/openbot_secret
 chown openbot:openbot /var/lib/openbot/.asaas/openbot_url /var/lib/openbot/.asaas/openbot_secret
 chmod 600 /var/lib/openbot/.asaas/openbot_url /var/lib/openbot/.asaas/openbot_secret
-echo -n "Teste de entrega ao OpenBot (esperado: openbot 202): "
-sudo -u openbot -H /var/lib/openbot/bin/asaas-relay teste teste-instalacao
+echo "Enviando um aviso de teste ao OpenBot..."
+R="$(sudo -u openbot -H /var/lib/openbot/bin/asaas-relay teste teste-instalacao 2>&1 || true)"
+case "$R" in
+  "openbot 2"*)
+    echo "✅ Webhook verificado: o OpenBot recebeu e aceitou o aviso de teste."
+    echo "   Pode seguir para o proximo passo: sudo loja-webhook-asaas SEU_EMAIL";;
+  *)
+    echo "❌ O OpenBot nao aceitou o aviso de teste: $R"
+    echo "   Confira se o endpoint e o segredo sao da rotina \"Pagamento confirmado\" e rode de novo."
+    exit 1;;
+esac
 CMDEOF
 cat > /usr/local/bin/loja-webhook-asaas <<'CMDEOF'
 #!/usr/bin/env bash
