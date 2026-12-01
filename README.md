@@ -9,7 +9,7 @@ agentes de IA rodando na sua própria VPS.
 
 ## O que você precisa
 
-- VPS com **Ubuntu 24.04** (4 GB de RAM atende um ou dois agentes) e acesso root.
+- VPS com **Ubuntu 26.04** (4 GB de RAM atende um ou dois agentes) e acesso root.
 - Um **subdomínio** apontado para o IP da VPS por registro A (ex.: `pix.seudominio.com.br`),
   com as portas 80 e 443 liberadas.
 - Conta no [OpenBot](https://openbot.run) e uma assinatura do Claude para conectar nele.
@@ -78,3 +78,20 @@ Tudo deve aparecer como `active`, `ok` e `200`. Depois mande "oi" para o número
 - **Segredos:** nunca suba chaves para o repositório. Elas ficam em
   `/var/lib/openbot/.asaas/` na VPS, com permissão restrita.
 - **Agentes têm acesso à máquina:** use uma VPS dedicada a isso.
+
+## 🛠️ Suporte Profissional
+
+Precisa de ajuda para melhorar, customizar ou implementar o projeto?
+
+📱 **WhatsApp:** +55 61 9 9687-8959
+
+💼 Temos uma equipe especializada para:
+
+- ✅ Customizações e melhorias
+- ✅ Implementação e deploy completo
+- ✅ Configuração de arquitetura SaaS
+- ✅ Integração com outras APIs
+- ✅ Desenvolvimento de features específicas
+- ✅ Suporte técnico dedicado
+- ✅ Consultoria em automação WhatsApp
+- ✅ Treinamento e documentação
