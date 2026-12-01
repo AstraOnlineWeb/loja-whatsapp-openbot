@@ -1,29 +1,50 @@
 #!/usr/bin/env bash
 # Loja no WhatsApp com OpenBot + AstraCalls + Asaas - instalador da VPS
-# Em uso em Ubuntu 26.04. Rode como root:
-#   sudo bash instalar-loja.sh pix.seudominio.com.br
+# Feito para Ubuntu 26.04. Rode como root:
+#   sudo bash instalar-loja.sh pix.seudominio.com.br call.seudominio.com.br voce@exemplo.com
 # ou, com o arquivo hospedado:
-#   curl -fsSL URL_DO_ARQUIVO | sudo bash -s -- pix.seudominio.com.br
-# Antes de rodar, aponte o subdominio (registro A) para o IP desta VPS.
+#   curl -fsSL URL_DO_ARQUIVO | sudo bash -s -- pix.seudominio.com.br call.seudominio.com.br voce@exemplo.com
+# Parametros:
+#   1) subdominio que recebe o aviso de pagamento do Asaas
+#   2) subdominio do painel e da API da AstraCalls
+#   3) e-mail usado pelo Let's Encrypt nos certificados HTTPS
+# Antes de rodar, aponte os dois subdominios (registro A) para o IP desta VPS.
 set -euo pipefail
 
 DOMINIO="${1:-}"
+DOMINIO_CALL="${2:-}"
+EMAIL="${3:-}"
 LAR=/var/lib/openbot
+LOJA=/opt/loja
 erro() { echo "ERRO: $*" >&2; exit 1; }
 passo() { echo; echo "==> $*"; }
+dominio_ok() { echo "$1" | grep -Eq '^[a-z0-9]([a-z0-9-]*\.)+[a-z]{2,}$'; }
 
 [ "$(id -u)" = "0" ] || erro "rode como root (sudo)."
 if [ -z "$DOMINIO" ]; then
-  read -r -p "Subdominio que aponta para esta VPS (ex.: pix.seudominio.com.br): " DOMINIO </dev/tty
+  read -r -p "Subdominio do aviso de pagamento (ex.: pix.seudominio.com.br): " DOMINIO </dev/tty
 fi
-echo "$DOMINIO" | grep -Eq '^[a-z0-9]([a-z0-9-]*\.)+[a-z]{2,}$' || erro "subdominio invalido: $DOMINIO"
+if [ -z "$DOMINIO_CALL" ]; then
+  read -r -p "Subdominio da AstraCalls (ex.: call.seudominio.com.br): " DOMINIO_CALL </dev/tty
+fi
+if [ -z "$EMAIL" ]; then
+  read -r -p "E-mail para os certificados HTTPS (Let's Encrypt): " EMAIL </dev/tty
+fi
+dominio_ok "$DOMINIO" || erro "subdominio invalido: $DOMINIO"
+dominio_ok "$DOMINIO_CALL" || erro "subdominio invalido: $DOMINIO_CALL"
+[ "$DOMINIO" != "$DOMINIO_CALL" ] || erro "os dois subdominios precisam ser diferentes."
+echo "$EMAIL" | grep -Eq '^[^@ ]+@[^@ ]+\.[^@ ]+$' || erro "e-mail invalido: $EMAIL"
 
-passo "1/6 Pacotes do sistema"
+passo "1/7 Pacotes do sistema"
 export DEBIAN_FRONTEND=noninteractive
 apt-get update -y
-apt-get install -y curl ca-certificates python3 caddy
+apt-get install -y curl ca-certificates python3 iproute2
+if ! command -v docker >/dev/null 2>&1; then
+  apt-get install -y docker.io
+fi
+systemctl enable --now docker
 
-passo "2/6 OpenBot (instalador oficial)"
+passo "2/7 OpenBot (instalador oficial)"
 if command -v openbot >/dev/null 2>&1; then
   echo "OpenBot ja instalado, mantendo."
 else
@@ -32,7 +53,7 @@ fi
 id openbot >/dev/null 2>&1 || erro "usuario 'openbot' nao existe; a instalacao do OpenBot falhou."
 [ -d "$LAR" ] || erro "pasta $LAR nao existe; a instalacao do OpenBot falhou."
 
-passo "3/6 Scripts da loja (Pix e receptor do webhook)"
+passo "3/7 Scripts da loja (Pix e receptor do webhook)"
 install -d -o openbot -g openbot -m 755 "$LAR/bin"
 install -d -o openbot -g openbot -m 700 "$LAR/.asaas"
 cat > "$LAR/bin/pix" <<'PIXEOF'
@@ -121,7 +142,7 @@ PIXEOF
 cat > "$LAR/bin/asaas-relay" <<'RELAYEOF'
 #!/usr/bin/env python3
 """Recebe webhooks do Asaas, confere o token e repassa ao OpenBot assinado (Standard Webhooks).
-Uso: asaas-relay            -> sobe o servidor em 127.0.0.1:8787
+Uso: asaas-relay            -> sobe o servidor na porta 8787 (RELAY_BIND, padrao 127.0.0.1)
      asaas-relay registrar  -> gera o token e cadastra o webhook no Asaas
      asaas-relay teste REF  -> envia um aviso de teste ao OpenBot (sem passar pelo Asaas)"""
 import sys, os, json, threading, hmac, hashlib, base64, secrets, time, uuid, urllib.request, urllib.error
@@ -241,39 +262,234 @@ if __name__ == "__main__":
     elif len(sys.argv) >= 3 and sys.argv[1] == "teste":
         print(repassar({"referencia": sys.argv[2], "valor_reais": 0, "status": "TESTE", "evento": "TESTE"}))
     else:
-        ThreadingHTTPServer(("127.0.0.1", 8787), H).serve_forever()
+        ThreadingHTTPServer((os.environ.get("RELAY_BIND", "127.0.0.1"), 8787), H).serve_forever()
 RELAYEOF
 chmod 755 "$LAR/bin/pix" "$LAR/bin/asaas-relay"
 chown openbot:openbot "$LAR/bin/pix" "$LAR/bin/asaas-relay"
 echo "https://$DOMINIO/asaas" > "$LAR/.asaas/public_url"
 chown openbot:openbot "$LAR/.asaas/public_url"
 
-passo "4/6 HTTPS do subdominio (Caddy) e servico do receptor"
-if [ -f /etc/caddy/Caddyfile ] && ! grep -q "$DOMINIO" /etc/caddy/Caddyfile; then
-  cp /etc/caddy/Caddyfile "/etc/caddy/Caddyfile.antes-da-loja.$(date +%s)"
+passo "4/7 Docker Swarm e Traefik (HTTPS)"
+# Instalacao antiga deste projeto usava Caddy e um servico systemd: desliga para liberar as portas.
+if [ -f /etc/systemd/system/asaas-relay.service ]; then
+  systemctl disable --now asaas-relay >/dev/null 2>&1 || true
+  rm -f /etc/systemd/system/asaas-relay.service
+  systemctl daemon-reload
 fi
-cat > /etc/caddy/Caddyfile <<CADDYEOF
-$DOMINIO {
-    reverse_proxy 127.0.0.1:8787
-}
-CADDYEOF
-cat > /etc/systemd/system/asaas-relay.service <<'UNITEOF'
-[Unit]
-Description=Receptor do webhook do Asaas (loja OpenBot)
-After=network-online.target
-[Service]
-User=openbot
-ExecStart=/usr/bin/python3 /var/lib/openbot/bin/asaas-relay
-Restart=always
-[Install]
-WantedBy=multi-user.target
-UNITEOF
-systemctl daemon-reload
-systemctl enable asaas-relay >/dev/null 2>&1
-systemctl restart asaas-relay
-systemctl restart caddy
+if grep -q 'reverse_proxy 127.0.0.1:8787' /etc/caddy/Caddyfile 2>/dev/null; then
+  systemctl disable --now caddy >/dev/null 2>&1 || true
+  echo "Caddy da instalacao antiga desligado (o Traefik assume as portas 80 e 443)."
+fi
 
-passo "5/6 Comandos de apoio"
+if [ "$(docker info --format '{{.Swarm.LocalNodeState}}' 2>/dev/null)" != "active" ]; then
+  IP_LOCAL="$(ip -4 route get 1.1.1.1 | awk '{for(i=1;i<=NF;i++) if($i=="src") print $(i+1)}')"
+  [ -n "$IP_LOCAL" ] || erro "nao consegui descobrir o IP desta VPS para iniciar o Swarm."
+  docker swarm init --advertise-addr "$IP_LOCAL" >/dev/null
+  echo "Swarm iniciado em $IP_LOCAL."
+else
+  echo "Swarm ja ativo, mantendo."
+fi
+docker network inspect network_public >/dev/null 2>&1 \
+  || docker network create --driver overlay --attachable network_public >/dev/null
+
+install -d -m 700 "$LOJA"
+if docker service ls --format '{{.Name}}' | grep -qi traefik && [ ! -f "$LOJA/traefik.yaml" ]; then
+  echo "Ja existe um Traefik neste Swarm, mantendo o seu."
+  echo "Ele precisa usar a rede 'network_public' e o resolvedor 'letsencryptresolver'."
+else
+  if ! docker service inspect traefik_traefik >/dev/null 2>&1 \
+     && ss -ltnH '( sport = :80 or sport = :443 )' | grep -q .; then
+    erro "as portas 80/443 ja estao em uso por outro programa. Libere-as e rode de novo."
+  fi
+  docker volume create volume_swarm_certificates >/dev/null
+  cat > "$LOJA/traefik.yaml" <<TRAEFIKEOF
+version: "3.8"
+services:
+  traefik:
+    image: traefik:v3.6.2
+    command:
+      - "--providers.swarm=true"
+      - "--providers.swarm.endpoint=unix:///var/run/docker.sock"
+      - "--providers.swarm.exposedbydefault=false"
+      - "--providers.swarm.network=network_public"
+      - "--entrypoints.web.address=:80"
+      - "--entrypoints.web.http.redirections.entryPoint.to=websecure"
+      - "--entrypoints.web.http.redirections.entryPoint.scheme=https"
+      - "--entrypoints.web.http.redirections.entrypoint.permanent=true"
+      - "--entrypoints.websecure.address=:443"
+      - "--entrypoints.web.transport.respondingTimeouts.idleTimeout=3600"
+      - "--certificatesresolvers.letsencryptresolver.acme.httpchallenge=true"
+      - "--certificatesresolvers.letsencryptresolver.acme.httpchallenge.entrypoint=web"
+      - "--certificatesresolvers.letsencryptresolver.acme.storage=/etc/traefik/letsencrypt/acme.json"
+      - "--certificatesresolvers.letsencryptresolver.acme.email=$EMAIL"
+      - "--log.level=INFO"
+    volumes:
+      - "vol_certificates:/etc/traefik/letsencrypt"
+      - "/var/run/docker.sock:/var/run/docker.sock:ro"
+    networks:
+      - network_public
+    ports:
+      - target: 80
+        published: 80
+        mode: host
+      - target: 443
+        published: 443
+        mode: host
+    deploy:
+      placement:
+        constraints:
+          - node.role == manager
+volumes:
+  vol_certificates:
+    external: true
+    name: volume_swarm_certificates
+networks:
+  network_public:
+    external: true
+    name: network_public
+TRAEFIKEOF
+  docker stack deploy -c "$LOJA/traefik.yaml" traefik
+fi
+
+passo "5/7 AstraCalls e receptor do webhook (stacks do Swarm)"
+# Senhas geradas uma unica vez e reaproveitadas em reinstalacoes (o banco guarda a senha antiga).
+PG_PASS=""; API_KEY=""
+if [ -f "$LOJA/config.env" ]; then
+  PG_PASS="$(sed -n 's/^PG_PASS=//p' "$LOJA/config.env")"
+  API_KEY="$(sed -n 's/^API_KEY=//p' "$LOJA/config.env")"
+fi
+[ -n "$PG_PASS" ] || PG_PASS="$(python3 -c 'import secrets; print(secrets.token_hex(20))')"
+[ -n "$API_KEY" ] || API_KEY="$(python3 -c 'import secrets; print(secrets.token_hex(24))')"
+( umask 077; cat > "$LOJA/config.env" <<CONFEOF
+DOMINIO=$DOMINIO
+DOMINIO_CALL=$DOMINIO_CALL
+EMAIL=$EMAIL
+PG_PASS=$PG_PASS
+API_KEY=$API_KEY
+CONFEOF
+)
+
+( umask 077; cat > "$LOJA/astracalls.yaml" <<CALLSEOF
+version: "3.8"
+services:
+  wacalls:
+    image: astraonline/astracalls:latest
+    command: ["-addr", ":8080", "-static", "/app/client/dist", "-debug"]
+    environment:
+      - WACALLS_PUBLIC_IP=auto
+      - WACALLS_UDP_PORT=50000
+      # Ligacoes simultaneas por sessao (0 = ilimitado).
+      - WACALLS_MAX_CALLS=8
+      # Chave do painel e da API (X-API-Key). Veja com: sudo loja-astracalls-chave
+      - WACALLS_API_KEY=$API_KEY
+      - WACALLS_DEFAULT_TRANSPORT=websocket
+      - WACALLS_GROUP_CALLS=1
+      - WACALLS_PG_URL=postgres://wacalls:$PG_PASS@127.0.0.1:5439/postgres?sslmode=disable
+      - WACALLS_PG_NAMESPACE=wacalls
+    networks:
+      - hostnet
+    deploy:
+      mode: replicated
+      replicas: 1
+      placement:
+        constraints:
+          - node.role == manager
+
+  postgres-wacalls:
+    image: postgres:16-alpine
+    command: ["postgres", "-c", "listen_addresses=127.0.0.1", "-c", "port=5439"]
+    environment:
+      - POSTGRES_USER=wacalls
+      - POSTGRES_PASSWORD=$PG_PASS
+      - POSTGRES_DB=postgres
+      - PGPORT=5439
+    volumes:
+      - wacalls_pg_data:/var/lib/postgresql/data
+    networks:
+      - hostnet
+    deploy:
+      mode: replicated
+      replicas: 1
+      placement:
+        constraints:
+          - node.role == manager
+
+  proxy:
+    image: alpine/socat
+    command: "TCP4-LISTEN:8080,fork,reuseaddr TCP4:host.docker.internal:8080"
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
+    networks:
+      - network_public
+    deploy:
+      mode: replicated
+      replicas: 1
+      placement:
+        constraints:
+          - node.role == manager
+      labels:
+        - "traefik.enable=true"
+        - "traefik.http.routers.wacalls.rule=Host(\`$DOMINIO_CALL\`)"
+        - "traefik.http.routers.wacalls.entrypoints=websecure"
+        - "traefik.http.routers.wacalls.tls.certresolver=letsencryptresolver"
+        - "traefik.http.services.wacalls.loadbalancer.server.port=8080"
+
+networks:
+  hostnet:
+    external: true
+    name: host
+  network_public:
+    external: true
+    name: network_public
+
+volumes:
+  wacalls_pg_data:
+    name: wacalls_pg_data
+CALLSEOF
+)
+docker stack deploy -c "$LOJA/astracalls.yaml" astracalls
+
+# Receptor do webhook do Asaas: roda em conteiner, como o usuario openbot, lendo os
+# mesmos arquivos de /var/lib/openbot/.asaas. O Traefik entrega https://$DOMINIO a ele.
+RELAY_EXISTIA=0
+docker service inspect loja_relay >/dev/null 2>&1 && RELAY_EXISTIA=1
+cat > "$LOJA/relay.yaml" <<RELAYYAMLEOF
+version: "3.8"
+services:
+  relay:
+    image: python:3.13-alpine
+    command: ["python3", "$LAR/bin/asaas-relay"]
+    user: "$(id -u openbot):$(id -g openbot)"
+    environment:
+      - HOME=$LAR
+      - RELAY_BIND=0.0.0.0
+    volumes:
+      - $LAR/.asaas:$LAR/.asaas
+      - $LAR/bin:$LAR/bin:ro
+    networks:
+      - network_public
+    deploy:
+      mode: replicated
+      replicas: 1
+      placement:
+        constraints:
+          - node.role == manager
+      labels:
+        - "traefik.enable=true"
+        - "traefik.http.routers.loja-asaas.rule=Host(\`$DOMINIO\`)"
+        - "traefik.http.routers.loja-asaas.entrypoints=websecure"
+        - "traefik.http.routers.loja-asaas.tls.certresolver=letsencryptresolver"
+        - "traefik.http.services.loja-asaas.loadbalancer.server.port=8787"
+networks:
+  network_public:
+    external: true
+    name: network_public
+RELAYYAMLEOF
+docker stack deploy -c "$LOJA/relay.yaml" loja
+# Em reinstalacao, reinicia o receptor para carregar o script e o endereco novos.
+[ "$RELAY_EXISTIA" = "1" ] && docker service update --force --quiet loja_relay >/dev/null
+
+passo "6/7 Comandos de apoio"
 cat > /usr/local/bin/loja-chave-asaas <<'CMDEOF'
 #!/usr/bin/env bash
 # Guarda a chave de API do Asaas (digitacao oculta).
@@ -311,17 +527,32 @@ EMAIL="${1:-}"
 [ -n "$EMAIL" ] || read -r -p "E-mail para avisos de falha do webhook: " EMAIL </dev/tty
 sudo -u openbot -H /var/lib/openbot/bin/asaas-relay registrar "$EMAIL"
 CMDEOF
+cat > /usr/local/bin/loja-astracalls-chave <<'CMDEOF'
+#!/usr/bin/env bash
+# Mostra a chave do painel e da API da AstraCalls desta VPS.
+[ "$(id -u)" = "0" ] || { echo "rode com sudo"; exit 1; }
+echo "Painel: https://$(sed -n 's/^DOMINIO_CALL=//p' /opt/loja/config.env)"
+echo "Chave:  $(sed -n 's/^API_KEY=//p' /opt/loja/config.env)"
+CMDEOF
 cat > /usr/local/bin/loja-status <<'CMDEOF'
 #!/usr/bin/env bash
 # Mostra o estado da instalacao (nao exibe segredos).
+[ "$(id -u)" = "0" ] || { echo "rode com sudo"; exit 1; }
 A=/var/lib/openbot/.asaas
 URL="$(cat $A/public_url 2>/dev/null || true)"
+CALL="$(sed -n 's/^DOMINIO_CALL=//p' /opt/loja/config.env 2>/dev/null)"
 ok() { [ -s "$A/$1" ] && echo "ok" || echo "FALTA"; }
+svc() { R="$(docker service ls --filter "name=$1" --format '{{.Replicas}}' 2>/dev/null | head -n 1)"; echo "${R:-nao encontrado}"; }
+http() { curl -s -m 10 -o /dev/null -w '%{http_code}' "$1" 2>/dev/null; }
 echo "OpenBot:            $(systemctl is-active openbot 2>/dev/null || echo '?')"
-echo "Receptor (relay):   $(systemctl is-active asaas-relay)"
-echo "Caddy (HTTPS):      $(systemctl is-active caddy)"
+echo "Traefik (HTTPS):    $(svc traefik_traefik) (esperado 1/1)"
+echo "AstraCalls:         $(svc astracalls_wacalls) (esperado 1/1)"
+echo "Banco AstraCalls:   $(svc astracalls_postgres-wacalls) (esperado 1/1)"
+echo "Proxy AstraCalls:   $(svc astracalls_proxy) (esperado 1/1)"
+echo "Receptor (relay):   $(svc loja_relay) (esperado 1/1)"
+echo "Painel AstraCalls:  https://${CALL:-FALTA} -> $(http "https://$CALL/") (qualquer codigo diferente de 000, 404 e 502)"
 echo "Endereco publico:   ${URL:-FALTA}"
-echo "HTTPS responde:     $(curl -s -m 10 -o /dev/null -w '%{http_code}' "${URL%/asaas}/ok" 2>/dev/null) (esperado 200)"
+echo "HTTPS responde:     $(http "${URL%/asaas}/ok") (esperado 200)"
 echo "Chave do Asaas:     $(ok key)"
 echo "Endpoint OpenBot:   $(ok openbot_url)"
 echo "Segredo OpenBot:    $(ok openbot_secret)"
@@ -329,16 +560,31 @@ echo "Token do webhook:   $(ok webhook_token) (criado pelo loja-webhook-asaas)"
 echo "Ultimos avisos:"; tail -n 5 $A/relay.log 2>/dev/null || echo "  (nenhum ainda)"
 CMDEOF
 chmod 755 /usr/local/bin/loja-chave-asaas /usr/local/bin/loja-webhook-openbot /usr/local/bin/loja-webhook-asaas /usr/local/bin/loja-status
+chmod 700 /usr/local/bin/loja-astracalls-chave
 
-passo "6/6 Conferencia"
-sleep 8
-COD="$(curl -s -m 15 -o /dev/null -w '%{http_code}' "https://$DOMINIO/ok" || true)"
+passo "7/7 Conferencia (baixa as imagens e emite os certificados; pode levar alguns minutos)"
+COD=""; COD_CALL=""
+for _ in $(seq 1 36); do
+  COD="$(curl -s -m 10 -o /dev/null -w '%{http_code}' "https://$DOMINIO/ok" || true)"
+  COD_CALL="$(curl -s -m 10 -o /dev/null -w '%{http_code}' "https://$DOMINIO_CALL/" || true)"
+  case "$COD_CALL" in 000|404|502|503|504) CALL_OK=0;; *) CALL_OK=1;; esac
+  [ "$COD" = "200" ] && [ "$CALL_OK" = "1" ] && break
+  sleep 5
+done
 if [ "$COD" = "200" ]; then
-  echo "HTTPS ok: https://$DOMINIO responde 200."
+  echo "Webhook ok: https://$DOMINIO/ok responde 200."
 else
   echo "ATENCAO: https://$DOMINIO/ok respondeu '$COD' (esperado 200)."
-  echo "Confira se o registro A do subdominio aponta para esta VPS e se as portas 80 e 443 estao liberadas no firewall."
-  echo "Depois rode: systemctl restart caddy && loja-status"
+fi
+if [ "${CALL_OK:-0}" = "1" ]; then
+  echo "AstraCalls ok: https://$DOMINIO_CALL responde ($COD_CALL)."
+else
+  echo "ATENCAO: https://$DOMINIO_CALL respondeu '$COD_CALL'."
+fi
+if [ "$COD" != "200" ] || [ "${CALL_OK:-0}" != "1" ]; then
+  echo "Confira se os registros A dos dois subdominios apontam para esta VPS e se as portas"
+  echo "80 e 443 (TCP) estao liberadas no firewall. Depois rode: sudo loja-status"
+  echo "Para ver o que cada servico diz: docker service ls ; docker service logs NOME"
 fi
 
 cat <<FIMEOF
@@ -346,9 +592,12 @@ cat <<FIMEOF
 Instalacao concluida. Proximos passos:
   1) sudo openbot login            (e-mail + codigo; liga esta VPS a sua conta)
   2) sudo loja-chave-asaas         (guarda a chave de API do Asaas)
-  3) No OpenBot (openbot.run/app): conecte o Claude, envie o arquivo montar-loja.md
+  3) sudo loja-astracalls-chave    (mostra o endereco e a chave do painel da AstraCalls)
+     Abra o painel, conecte o numero do WhatsApp e gere a chave do MCP.
+  4) No OpenBot (openbot.run/app): conecte o Claude, envie o arquivo montar-loja.md
      ao primeiro agente e siga o que ele pedir.
-  4) sudo loja-webhook-openbot     (endpoint + segredo do fluxo de pagamento)
-  5) sudo loja-webhook-asaas SEU_EMAIL
-  6) sudo loja-status              (confere tudo)
+  5) sudo loja-webhook-openbot     (endpoint + segredo do fluxo de pagamento)
+  6) sudo loja-webhook-asaas SEU_EMAIL
+  7) sudo loja-status              (confere tudo)
+Libere tambem a porta 50000/UDP no firewall: as ligacoes da AstraCalls usam ela.
 FIMEOF

@@ -7,7 +7,7 @@
 ## Preencha antes de enviar
 
 - **NOME_DA_LOJA:** `Minha Loja`
-- **URL_MCP_ASTRACALLS:** `https://call.trecofantastico.com.br/mcp/SUA_CHAVE_ACMCP?toolsets=loja,mensagens`
+- **URL_MCP_ASTRACALLS:** `https://call.seudominio.com.br/mcp/SUA_CHAVE_ACMCP?toolsets=loja,mensagens`
 
 ---
 
