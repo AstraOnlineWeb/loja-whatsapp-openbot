@@ -3,9 +3,9 @@
 Atendimento, carrinho, cobrança Pix e confirmação de pagamento pelo WhatsApp, feitos por
 agentes de IA rodando na sua própria VPS.
 
-> **Estado:** os scripts foram extraídos de uma loja em funcionamento, mas a instalação do
-> zero por este repositório ainda não foi validada. Teste numa VPS limpa antes de usar com
-> clientes.
+> **Estado:** os scripts foram extraídos de uma loja em funcionamento em Ubuntu 26.04, mas a
+> instalação do zero por este repositório ainda não foi validada. Teste numa VPS limpa antes
+> de usar com clientes.
 
 ## O que você precisa
 

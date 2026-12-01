@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Loja no WhatsApp com OpenBot + AstraCalls + Asaas - instalador da VPS
-# Feito para Ubuntu 26.04. Rode como root:
+# Em uso em Ubuntu 26.04. Rode como root:
 #   sudo bash instalar-loja.sh pix.seudominio.com.br
 # ou, com o arquivo hospedado:
 #   curl -fsSL URL_DO_ARQUIVO | sudo bash -s -- pix.seudominio.com.br
