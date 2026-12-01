@@ -83,7 +83,7 @@ Responda com uma lista curta contendo:
 2. O **endpoint** de cada uma das duas rotinas de webhook, identificando qual é
    "Mensagens do WhatsApp" e qual é "Pagamento confirmado".
 3. Este lembrete para o dono, que precisa fazer à mão o que você não consegue:
-   - **Segredos:** em Fluxos de trabalho, abrir as rotinas "Mensagens do WhatsApp" e
+   - **Segredos:** no chat do Atendente, em Configurações → Rotinas, abrir as rotinas "Mensagens do WhatsApp" e
      "Pagamento confirmado" e copiar o "Segredo de assinatura" de cada uma (ele aparece
      uma vez; o ícone de girar gera outro).
    - **VPS:** rodar `sudo loja-conectar` e colar os dois segredos. Esse comando cadastra

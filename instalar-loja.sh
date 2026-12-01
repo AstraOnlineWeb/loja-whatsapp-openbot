@@ -606,7 +606,7 @@ def pedir_endereco(nome, achados):
 def pedir_segredo(nome):
     s = getpass.getpass('Cole o Segredo de assinatura de "%s" (nao aparece na tela): ' % nome).strip()
     if not s.startswith("whsec_"):
-        fim('segredo invalido: ele comeca com whsec_ e fica em Fluxos de trabalho, na rotina "%s".' % nome)
+        fim('segredo invalido: ele comeca com whsec_ e fica no chat do Atendente > Configuracoes > Rotinas, na rotina "%s".' % nome)
     return s
 
 
@@ -658,7 +658,7 @@ def main():
     achados = enderecos()
     url_wa = pedir_endereco(ROTINA_WA, achados)
     url_pg = pedir_endereco(ROTINA_PG, achados)
-    print("   Os segredos ficam em openbot.run/app > Fluxos de trabalho > abra a rotina >")
+    print("   Os segredos ficam em openbot.run/app > chat do Atendente > Configuracoes > Rotinas > abra a rotina >")
     print('   "Segredo de assinatura" (se nao aparecer, clique no icone de girar para gerar outro).')
     seg_wa = pedir_segredo(ROTINA_WA)
     seg_pg = pedir_segredo(ROTINA_PG)

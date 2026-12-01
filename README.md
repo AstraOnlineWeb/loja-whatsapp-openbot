@@ -72,7 +72,8 @@ chave do MCP.
 
 ## 5. Ligar os webhooks (um comando)
 
-No OpenBot, em **Fluxos de trabalho**, abra as rotinas "Mensagens do WhatsApp" e
+No OpenBot, abra o chat do **Atendente**, vá em **Configurações → Rotinas** (não é a tela
+"Fluxos de trabalho") e abra as rotinas "Mensagens do WhatsApp" e
 "Pagamento confirmado" e copie o **Segredo de assinatura** de cada uma (começa com
 `whsec_`; se não aparecer, o ícone de girar gera outro). Depois, na VPS:
 
