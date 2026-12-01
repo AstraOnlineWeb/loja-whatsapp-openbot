@@ -842,11 +842,32 @@ def main():
         else:
             fim("o Asaas nao aceitou o cadastro do webhook: %s" % (d.get("detalhe") or d or "sem resposta"))
 
-    print("\n== Repescagem (recupera mensagem que o OpenBot descartar por 'ocupado')")
-    gravar("openbot_msg_url", url_wa + "\n")
-    gravar("openbot_msg_secret", seg_wa)
-    dom = conf.get("DOMINIO", "")
-    if not dom:
+    # Repescagem: DESLIGADA por padrao. Ela re-cutuca o chat e, enquanto se espera o cliente
+    # confirmar, o agente reenvia o resumo (duplicatas). So faz sentido com o OpenBot em
+    # 1 turno por vez. Para ligar: rode "sudo REPESCAGEM=1 loja-conectar".
+    if os.environ.get("REPESCAGEM") != "1":
+        print("\n(Repescagem desligada. Para ligar: sudo REPESCAGEM=1 loja-conectar)")
+        # garante que nao sobrou repescagem de uma execucao anterior
+        for x in astracalls(chave, "GET", base).get("webhooks", []):
+            if x.get("name") == NOME_REPESCA:
+                astracalls(chave, "DELETE", "%s/%s" % (base, x["id"]), fatal=False)
+        apagou = False
+        for f in ("openbot_msg_url", "openbot_msg_secret", "whatsapp_token", "whatsapp_secret"):
+            p = os.path.join(A, f)
+            if os.path.exists(p):
+                os.remove(p); apagou = True
+        if apagou:
+            subprocess.run(["docker", "service", "update", "--force", "--quiet", "loja_relay"],
+                           capture_output=True, text=True)
+        dom = None
+    else:
+        print("\n== Repescagem (recupera mensagem que o OpenBot descartar por 'ocupado')")
+        gravar("openbot_msg_url", url_wa + "\n")
+        gravar("openbot_msg_secret", seg_wa)
+        dom = conf.get("DOMINIO", "")
+    if dom is None:
+        pass
+    elif not dom:
         print("⚠️  Sem DOMINIO no config; repescagem nao configurada.")
     else:
         try:
