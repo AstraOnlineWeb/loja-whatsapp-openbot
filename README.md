@@ -3,11 +3,11 @@
 Atendimento, carrinho, cobrança Pix e confirmação de pagamento pelo WhatsApp, feitos por
 agentes de IA rodando na sua própria VPS.
 
-> **Estado:** a instalação do zero pelo comando abaixo foi validada em 01/12/2026 numa VPS
-> limpa com Ubuntu 26.04 (Docker Swarm, Traefik com HTTPS, AstraCalls e o receptor do
-> webhook, com entrega assinada conferida). O `montar-loja.md` e o fluxo completo com
-> OpenBot, WhatsApp e Asaas reais ainda não foram validados a partir deste repositório:
-> teste antes de usar com clientes.
+> **Estado:** validado em 01/12/2026 numa VPS limpa com Ubuntu 26.04: a instalação do zero
+> (Docker Swarm, Traefik com HTTPS, AstraCalls e o receptor do webhook, com entrega
+> assinada conferida) e o `montar-loja.md` (app, agentes e rotinas criados por um agente).
+> O `loja-conectar` e a venda completa com WhatsApp e Pix reais ainda não foram validados
+> de ponta a ponta a partir deste repositório: teste antes de usar com clientes.
 
 ## O que você precisa
 
@@ -26,7 +26,7 @@ agentes de IA rodando na sua própria VPS.
 |---|---|
 | OpenBot | Instalador oficial, serviço do sistema |
 | Traefik | Stack do Docker Swarm; cuida do HTTPS dos dois subdomínios |
-| AstraCalls + Postgres | Stack do Docker Swarm, no subdomínio da AstraCalls |
+| AstraCalls + Postgres | Stack do Docker Swarm, no subdomínio da AstraCalls (imagem `develop`, a que assina webhooks no formato do OpenBot) |
 | Receptor do webhook do Asaas | Stack do Docker Swarm, no subdomínio do pagamento |
 | Script `pix` e comandos `loja-*` | Direto na VPS |
 
@@ -70,17 +70,20 @@ chave do MCP.
    **Atendente** e **Gestor** e as três rotinas, e devolve os endpoints dos webhooks.
 4. No chat do Atendente, se houver uma pergunta inicial pendente, clique em **Pular**.
 
-## 5. Conectar os webhooks
+## 5. Ligar os webhooks (um comando)
 
-- **AstraCalls → OpenBot:** cadastre um webhook com o endpoint e o segredo da rotina
-  "Mensagens do WhatsApp", eventos `message`, `ignoreGroups: true`, `ignoreFromMe: true`
-  e `signatureFormat: standard-webhooks`.
-- **Asaas → VPS → OpenBot:**
+No OpenBot, em **Fluxos de trabalho**, abra as rotinas "Mensagens do WhatsApp" e
+"Pagamento confirmado" e copie o **Segredo de assinatura** de cada uma (começa com
+`whsec_`; se não aparecer, o ícone de girar gera outro). Depois, na VPS:
 
 ```bash
-sudo loja-webhook-openbot      # cola o endpoint e o segredo de "Pagamento confirmado"
-sudo loja-webhook-asaas voce@exemplo.com
+sudo loja-conectar
 ```
+
+O comando acha sozinho os endereços das duas rotinas, pede os dois segredos (não aparecem
+na tela) e faz o resto: guarda o fluxo de pagamento, cadastra o webhook na AstraCalls
+(só mensagens privadas, sem as enviadas pela própria loja), cadastra o webhook no Asaas e
+testa cada ligação.
 
 ## 6. Conferir
 
@@ -98,8 +101,9 @@ O OpenBot deve aparecer como `active`, os serviços do Swarm como `1/1`, os arqu
 | `loja-status` | Mostra o estado de cada peça, sem exibir segredos |
 | `loja-chave-asaas` | Guarda ou troca a chave de API do Asaas |
 | `loja-astracalls-chave` | Mostra o endereço e a chave do painel da AstraCalls |
-| `loja-webhook-openbot` | Guarda o endpoint e o segredo do fluxo de pagamento |
-| `loja-webhook-asaas EMAIL` | Cadastra o webhook de pagamento no Asaas |
+| `loja-conectar` | Liga todos os webhooks de uma vez (AstraCalls, Asaas e OpenBot) |
+| `loja-webhook-openbot` | Só o fluxo de pagamento: guarda o endpoint e o segredo, à mão |
+| `loja-webhook-asaas EMAIL` | Só o Asaas: cadastra o webhook de pagamento, à mão |
 | `docker service ls` | Lista os serviços do Swarm (Traefik, AstraCalls, receptor) |
 | `docker service logs NOME` | Mostra o log de um serviço |
 

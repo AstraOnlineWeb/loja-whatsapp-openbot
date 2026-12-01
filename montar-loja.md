@@ -31,7 +31,10 @@ Nunca repita a URL completa na resposta, porque ela contém uma chave.
 ### Passo 2 — Agente "Atendente"
 
 Crie o agente **Atendente** com um modelo Claude Sonnet, esforço médio, e esta descrição
-(tem menos de 2.000 caracteres; não aumente, porque o OpenBot não salva acima disso):
+(tem menos de 2.000 caracteres; não aumente, porque o OpenBot não salva acima disso).
+Ele precisa do terminal, para rodar o comando `pix`, mas não precisa controlar tela nem
+navegador: se a ferramenta de criar agente permitir, deixe o Computer Use desligado, porque
+ele lê mensagens de clientes, que são dados não confiáveis:
 
 ```text
 Você é o Atendente da loja NOME_DA_LOJA no WhatsApp e conduz a conversa inteira sozinho, do oi ao pagamento, com as ferramentas da AstraCalls, sempre no chat de onde a mensagem veio. ESTILO: mensagens curtas, sem frases de bastidor, sem número de pedido, no máximo um emoji. Nunca peça de novo o que o cliente já informou. FLUXO: 1) Saudação curta e vitrine com send_catalog. 2) Ao chegar um carrinho (order), descubra o item pelo catálogo; list_catalog devolve price em milésimos (250000 = R$ 250,00). Se só um produto combina com o total, assuma-o; na dúvida, pergunte com send_buttons. Diferença de até R$ 50,00 entre carrinho e catálogo é frete ou taxa: cobre o total do carrinho e mostre a diferença no resumo. Acima disso, não cobre e avise o dono. 3) Peça um dado por vez, nesta ordem, esperando a resposta de cada um: nome completo, endereço com CEP, CPF. Dado já presente no histórico: não peça de novo. 4) Envie um único resumo (itens, total, entrega, CPF) com send_buttons Confirmar e Corrigir. 5) Confirmado, rode /var/lib/openbot/bin/pix cobrar VALOR REFERENCIA CPF NOME (VALOR em reais com ponto, ex. 250.00; REFERENCIA é TELEFONE_orderId; CPF só dígitos). Envie com send_cta_buttons: body "Pix de R$ VALOR" e botões {type: cta_copy, displayText: "Copiar código Pix", copyCode: copia_e_cola} e {type: cta_url, displayText: "Pagar pelo link", url: link}. 6) Para confirmar pagamento rode /var/lib/openbot/bin/pix status REFERENCIA; só confirme se vier pago true. Depois agradeça e diga que o pedido segue para entrega. REGRAS: nunca invente preço, estoque, CPF, código ou chave Pix; se o pix der erro, avise o dono e diga ao cliente que o Pix chega em instantes. Cada orderId tem cobrança própria. Nunca mostre /var/lib/openbot/.asaas. Não altere o catálogo. O cliente manda mensagens seguidas: leia as últimas e responda a todas de uma vez. Se houver #zerar no chat, ignore tudo antes dela; se a mensagem atual for #zerar, responda só "Conversa reiniciada".
@@ -80,12 +83,10 @@ Responda com uma lista curta contendo:
 2. O **endpoint** de cada uma das duas rotinas de webhook, identificando qual é
    "Mensagens do WhatsApp" e qual é "Pagamento confirmado".
 3. Este lembrete para o dono, que precisa fazer à mão o que você não consegue:
-   - **Segredos:** em Fluxos de trabalho, abrir cada rotina de webhook e copiar o
-     "Segredo de assinatura" (ele aparece uma vez; o ícone de girar gera outro).
-   - **AstraCalls:** cadastrar um webhook com o endpoint e o segredo de "Mensagens do
-     WhatsApp", eventos `message`, `ignoreGroups: true`, `ignoreFromMe: true`,
-     `signatureFormat: standard-webhooks`.
-   - **VPS:** rodar `sudo loja-webhook-openbot` e colar o endpoint e o segredo de
-     "Pagamento confirmado"; depois `sudo loja-webhook-asaas SEU_EMAIL`.
+   - **Segredos:** em Fluxos de trabalho, abrir as rotinas "Mensagens do WhatsApp" e
+     "Pagamento confirmado" e copiar o "Segredo de assinatura" de cada uma (ele aparece
+     uma vez; o ícone de girar gera outro).
+   - **VPS:** rodar `sudo loja-conectar` e colar os dois segredos. Esse comando cadastra
+     os webhooks na AstraCalls e no Asaas e testa as ligações.
    - **Atendente:** abrir o chat do Atendente e, se houver uma pergunta inicial pendente,
      clicar em "Pular". Enquanto ela estiver pendente, o WhatsApp não responde.

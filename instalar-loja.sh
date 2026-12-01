@@ -16,6 +16,8 @@ DOMINIO_CALL="${2:-}"
 EMAIL="${3:-}"
 LAR=/var/lib/openbot
 LOJA=/opt/loja
+# Versao da imagem da AstraCalls. A "develop" e a que assina webhooks no formato do OpenBot.
+ASTRACALLS_TAG="${ASTRACALLS_TAG:-develop}"
 erro() { echo "ERRO: $*" >&2; exit 1; }
 passo() { echo; echo "==> $*"; }
 dominio_ok() { echo "$1" | grep -Eq '^[a-z0-9]([a-z0-9-]*\.)+[a-z]{2,}$'; }
@@ -373,7 +375,7 @@ CONFEOF
 version: "3.8"
 services:
   wacalls:
-    image: astraonline/astracalls:latest
+    image: astraonline/astracalls:$ASTRACALLS_TAG
     command: ["-addr", ":8080", "-static", "/app/client/dist", "-debug"]
     environment:
       - WACALLS_PUBLIC_IP=auto
@@ -558,6 +560,173 @@ cat > /usr/local/bin/loja-astracalls-chave <<'CMDEOF'
 echo "Painel: https://$(sed -n 's/^DOMINIO_CALL=//p' /opt/loja/config.env)"
 echo "Chave:  $(sed -n 's/^API_KEY=//p' /opt/loja/config.env)"
 CMDEOF
+cat > /usr/local/bin/loja-conectar <<'CONECTAREOF'
+#!/usr/bin/env python3
+"""Liga os webhooks da loja de uma vez:
+  AstraCalls -> OpenBot (mensagens do WhatsApp) e Asaas -> esta VPS -> OpenBot (pagamento).
+Os enderecos das rotinas sao lidos do OpenBot desta VPS; voce so cola os dois segredos."""
+import getpass, json, os, pwd, sqlite3, subprocess, sys, urllib.error, urllib.request
+
+A = "/var/lib/openbot/.asaas"
+CONF = "/opt/loja/config.env"
+DB = "/var/lib/openbot/.config/OpenBot/openbot.db"
+API = "http://127.0.0.1:8080"
+ROTINA_WA = "Mensagens do WhatsApp"
+ROTINA_PG = "Pagamento confirmado"
+NOME_HOOK = "OpenBot Loja"
+
+
+def fim(msg):
+    print("❌ " + msg)
+    sys.exit(1)
+
+
+def enderecos():
+    """Enderecos dos webhooks do OpenBot, por nome de rotina (so leitura)."""
+    try:
+        c = sqlite3.connect("file:%s?mode=ro" % DB, uri=True, timeout=5)
+        return dict(c.execute(
+            "select r.name, w.url from projection_routine_webhooks w "
+            "join projection_agent_routines r on r.routine_id = w.routine_id"))
+    except Exception:
+        return {}
+
+
+def pedir_endereco(nome, achados):
+    if achados.get(nome, "").startswith("https://"):
+        print('✅ Rotina "%s" encontrada no OpenBot.' % nome)
+        return achados[nome]
+    print('⚠️  Nao achei a rotina "%s" no OpenBot desta VPS.' % nome)
+    u = input("   Cole o Endpoint dela (https://signal.openbot.run/...): ").strip()
+    if not u.startswith("https://"):
+        fim("endpoint invalido.")
+    return u
+
+
+def pedir_segredo(nome):
+    s = getpass.getpass('Cole o Segredo de assinatura de "%s" (nao aparece na tela): ' % nome).strip()
+    if not s.startswith("whsec_"):
+        fim('segredo invalido: ele comeca com whsec_ e fica em Fluxos de trabalho, na rotina "%s".' % nome)
+    return s
+
+
+def gravar(nome, valor):
+    caminho = os.path.join(A, nome)
+    u = pwd.getpwnam("openbot")
+    fd = os.open(caminho, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    os.write(fd, valor.encode())
+    os.close(fd)
+    os.chown(caminho, u.pw_uid, u.pw_gid)
+    os.chmod(caminho, 0o600)
+
+
+def tem(nome):
+    try:
+        return os.path.getsize(os.path.join(A, nome)) > 0
+    except OSError:
+        return False
+
+
+def relay(*args):
+    r = subprocess.run(["sudo", "-u", "openbot", "-H", "/var/lib/openbot/bin/asaas-relay", *args],
+                       capture_output=True, text=True)
+    return (r.stdout or r.stderr).strip()
+
+
+def astracalls(chave, metodo, caminho, corpo=None):
+    req = urllib.request.Request(API + caminho, method=metodo,
+        data=json.dumps(corpo).encode() if corpo is not None else None,
+        headers={"X-API-Key": chave, "Content-Type": "application/json"})
+    try:
+        t = urllib.request.urlopen(req, timeout=40).read()
+        return json.loads(t) if t.strip() else {}
+    except urllib.error.HTTPError as e:
+        fim("a AstraCalls respondeu %s em %s: %s" % (e.code, caminho, e.read().decode(errors="replace")[:200]))
+    except Exception as e:
+        fim("nao consegui falar com a AstraCalls (%s). Confira com: sudo loja-status" % e)
+
+
+def main():
+    if os.geteuid() != 0:
+        fim("rode com sudo: sudo loja-conectar")
+    try:
+        conf = dict(l.strip().split("=", 1) for l in open(CONF) if "=" in l)
+    except OSError:
+        fim("nao achei %s. Rode o instalador primeiro." % CONF)
+
+    print("== 1/4 Rotinas do OpenBot")
+    achados = enderecos()
+    url_wa = pedir_endereco(ROTINA_WA, achados)
+    url_pg = pedir_endereco(ROTINA_PG, achados)
+    print("   Os segredos ficam em openbot.run/app > Fluxos de trabalho > abra a rotina >")
+    print('   "Segredo de assinatura" (se nao aparecer, clique no icone de girar para gerar outro).')
+    seg_wa = pedir_segredo(ROTINA_WA)
+    seg_pg = pedir_segredo(ROTINA_PG)
+    if seg_wa == seg_pg:
+        fim("os dois segredos sao iguais. Cada rotina tem o seu; copie um de cada.")
+
+    print("\n== 2/4 Pagamento: esta VPS -> OpenBot")
+    gravar("openbot_url", url_pg + "\n")
+    gravar("openbot_secret", seg_pg)
+    r = relay("teste", "teste-instalacao")
+    if not r.startswith("openbot 2"):
+        fim('o OpenBot recusou o aviso de teste (%s). Confira o segredo de "%s" e rode de novo.' % (r, ROTINA_PG))
+    print("✅ O OpenBot aceitou o aviso de teste de pagamento.")
+
+    print("\n== 3/4 WhatsApp: AstraCalls -> OpenBot")
+    chave = conf.get("API_KEY", "")
+    sessoes = [s for s in astracalls(chave, "GET", "/api/sessions").get("sessions", []) if s.get("paired")]
+    if not sessoes:
+        fim("nenhum numero de WhatsApp conectado na AstraCalls. Abra o painel (sudo loja-astracalls-chave), "
+            "conecte o numero e rode de novo.")
+    s = sessoes[0]
+    if len(sessoes) > 1:
+        print('⚠️  Ha %d numeros conectados; usando o primeiro ("%s").' % (len(sessoes), s.get("name")))
+    base = "/api/sessions/%s/webhooks" % s["id"]
+    for w in astracalls(chave, "GET", base).get("webhooks", []):
+        if w.get("name") == NOME_HOOK or w.get("url") == url_wa:
+            astracalls(chave, "DELETE", "%s/%s" % (base, w["id"]))
+    w = astracalls(chave, "POST", base, {"name": NOME_HOOK, "url": url_wa, "secret": seg_wa,
+        "events": ["message"], "ignoreGroups": True, "ignoreFromMe": True,
+        "signatureFormat": "standard-webhooks"})
+    if w.get("signatureFormat") != "standard-webhooks":
+        astracalls(chave, "DELETE", "%s/%s" % (base, w["id"]))
+        fim("esta versao da AstraCalls nao assina no formato que o OpenBot aceita (standard-webhooks). "
+            "Atualize a imagem da AstraCalls e rode de novo.")
+    t = astracalls(chave, "POST", "%s/%s/test" % (base, w["id"]))
+    if not str(t.get("status", "")).startswith("2"):
+        astracalls(chave, "DELETE", "%s/%s" % (base, w["id"]))
+        fim('o OpenBot recusou o teste da AstraCalls (%s). Confira o segredo de "%s" e rode de novo.'
+            % (t.get("status") or t, ROTINA_WA))
+    print('✅ Webhook "%s" cadastrado na AstraCalls e aceito pelo OpenBot.' % NOME_HOOK)
+
+    print("\n== 4/4 Asaas -> esta VPS")
+    if not tem("key"):
+        print("⚠️  Chave do Asaas ainda nao foi salva. Rode: sudo loja-chave-asaas  e depois  sudo loja-conectar")
+    elif tem("asaas_webhook_id"):
+        print("✅ Webhook de pagamento ja estava cadastrado no Asaas, mantido.")
+    else:
+        try:
+            d = json.loads(relay("registrar", conf.get("EMAIL", "")))
+        except Exception:
+            d = {}
+        if d.get("ok"):
+            gravar("asaas_webhook_id", str(d.get("id") or "ok"))
+            print("✅ Webhook de pagamento cadastrado no Asaas (%s)." % d.get("url"))
+        else:
+            fim("o Asaas nao aceitou o cadastro do webhook: %s" % (d.get("detalhe") or d or "sem resposta"))
+
+    print("\nTudo ligado. No chat do Atendente, se houver pergunta inicial pendente, clique em Pular.")
+    print("Depois mande \"oi\" para o numero da loja, de outro celular. Para conferir: sudo loja-status")
+
+
+if __name__ == "__main__":
+    try:
+        main()
+    except KeyboardInterrupt:
+        print("\ncancelado.")
+        sys.exit(1)
+CONECTAREOF
 cat > /usr/local/bin/loja-status <<'CMDEOF'
 #!/usr/bin/env bash
 # Mostra o estado da instalacao (nao exibe segredos).
@@ -583,7 +752,7 @@ echo "Segredo OpenBot:    $(ok openbot_secret)"
 echo "Token do webhook:   $(ok webhook_token) (criado pelo loja-webhook-asaas)"
 echo "Ultimos avisos:"; tail -n 5 $A/relay.log 2>/dev/null || echo "  (nenhum ainda)"
 CMDEOF
-chmod 755 /usr/local/bin/loja-chave-asaas /usr/local/bin/loja-webhook-openbot /usr/local/bin/loja-webhook-asaas /usr/local/bin/loja-status
+chmod 755 /usr/local/bin/loja-chave-asaas /usr/local/bin/loja-webhook-openbot /usr/local/bin/loja-webhook-asaas /usr/local/bin/loja-status /usr/local/bin/loja-conectar
 chmod 700 /usr/local/bin/loja-astracalls-chave
 
 passo "7/7 Conferencia (baixa as imagens e emite os certificados; pode levar alguns minutos)"
@@ -619,9 +788,8 @@ Instalacao concluida. Proximos passos:
   3) sudo loja-astracalls-chave    (mostra o endereco e a chave do painel da AstraCalls)
      Abra o painel, conecte o numero do WhatsApp e gere a chave do MCP.
   4) No OpenBot (openbot.run/app): conecte o Claude, envie o arquivo montar-loja.md
-     ao primeiro agente e siga o que ele pedir.
-  5) sudo loja-webhook-openbot     (endpoint + segredo do fluxo de pagamento)
-  6) sudo loja-webhook-asaas SEU_EMAIL
-  7) sudo loja-status              (confere tudo)
+     ao primeiro agente e espere ele terminar.
+  5) sudo loja-conectar            (liga todos os webhooks; voce so cola os 2 segredos)
+  6) sudo loja-status              (confere tudo)
 Libere tambem a porta 50000/UDP no firewall: as ligacoes da AstraCalls usam ela.
 FIMEOF
