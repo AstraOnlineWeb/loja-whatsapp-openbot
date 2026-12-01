@@ -5,7 +5,7 @@ agentes de IA rodando na sua própria VPS.
 
 > **Estado:** validado em 01/12/2026 numa VPS limpa com Ubuntu 26.04: a instalação do zero
 > (Docker Swarm, Traefik com HTTPS, AstraCalls e o receptor do webhook, com entrega
-> assinada conferida) e o `montar-loja.md` (app, agentes e rotinas criados por um agente).
+> assinada conferida) e o `montar-loja.md` (app, agentes e fluxos de trabalho criados por um agente).
 > O `loja-conectar` e a venda completa com WhatsApp e Pix reais ainda não foram validados
 > de ponta a ponta a partir deste repositório: teste antes de usar com clientes.
 
@@ -62,26 +62,26 @@ O comando mostra o endereço do painel e a chave de acesso (ela foi gerada na in
 não mostre em vídeo nem em print). Abra o painel, conecte o número do WhatsApp e gere a
 chave do MCP.
 
-## 4. Montar agentes e rotinas no OpenBot
+## 4. Montar agentes e fluxos no OpenBot
 
 1. Abra `openbot.run/app`, escolha a VPS e conecte o Claude.
 2. Abra o `montar-loja.md`, preencha o nome da loja e a URL do MCP da sua AstraCalls.
 3. Envie o arquivo ao primeiro agente. Ele cria o app do WhatsApp, os agentes
-   **Atendente** e **Gestor** e as três rotinas, e devolve os endpoints dos webhooks.
+   **Atendente** e **Gestor**, os dois fluxos de trabalho de webhook e a varredura diária.
 4. No chat do Atendente, se houver uma pergunta inicial pendente, clique em **Pular**.
 
 ## 5. Ligar os webhooks (um comando)
 
-No OpenBot, abra o chat do **Atendente**, vá em **Configurações → Rotinas** (não é a tela
-"Fluxos de trabalho") e abra as rotinas "Mensagens do WhatsApp" e
-"Pagamento confirmado" e copie o **Segredo de assinatura** de cada uma (começa com
-`whsec_`; se não aparecer, o ícone de girar gera outro). Depois, na VPS:
+No OpenBot, em **Fluxos de trabalho**, abra os fluxos "Mensagens do WhatsApp" e
+"Pagamento confirmado", clique no **Gatilho** webhook de cada um e copie o **Endpoint** e o
+**Segredo de assinatura** (o segredo começa com `whsec_`; se não aparecer, o ícone de girar
+gera outro). Depois, na VPS:
 
 ```bash
 sudo loja-conectar
 ```
 
-O comando acha sozinho os endereços das duas rotinas, pede os dois segredos (não aparecem
+O comando pede, para cada fluxo, o endpoint e o segredo (os segredos não aparecem
 na tela) e faz o resto: guarda o fluxo de pagamento, cadastra o webhook na AstraCalls
 (só mensagens privadas, sem as enviadas pela própria loja), cadastra o webhook no Asaas e
 testa cada ligação.

@@ -582,22 +582,34 @@ def fim(msg):
 
 
 def enderecos():
-    """Enderecos dos webhooks do OpenBot, por nome de rotina (so leitura)."""
+    """Enderecos dos webhooks do OpenBot (fluxos de trabalho e rotinas), por nome (so leitura)."""
+    out = {}
     try:
         c = sqlite3.connect("file:%s?mode=ro" % DB, uri=True, timeout=5)
-        return dict(c.execute(
+        try:
+            for nome, url in c.execute(
+                "select w.title, t.url from workflow_trigger_webhooks t "
+                "join workflows w on w.workflow_id = t.workflow_id"):
+                if url:
+                    out[nome] = url
+        except Exception:
+            pass
+        for nome, url in c.execute(
             "select r.name, w.url from projection_routine_webhooks w "
-            "join projection_agent_routines r on r.routine_id = w.routine_id"))
+            "join projection_agent_routines r on r.routine_id = w.routine_id"):
+            if url:
+                out.setdefault(nome, url)
     except Exception:
-        return {}
+        pass
+    return out
 
 
 def pedir_endereco(nome, achados):
     if achados.get(nome, "").startswith("https://"):
-        print('✅ Rotina "%s" encontrada no OpenBot.' % nome)
+        print('✅ Fluxo "%s" encontrado no OpenBot.' % nome)
         return achados[nome]
-    print('⚠️  Nao achei a rotina "%s" no OpenBot desta VPS.' % nome)
-    u = input("   Cole o Endpoint dela (https://signal.openbot.run/...): ").strip()
+    print('⚠️  Nao achei o endpoint do fluxo "%s" automaticamente (normal em fluxo de trabalho).' % nome)
+    u = input("   Cole o Endpoint do Gatilho webhook dele (https://signal.openbot.run/...): ").strip()
     if not u.startswith("https://"):
         fim("endpoint invalido.")
     return u
@@ -606,7 +618,7 @@ def pedir_endereco(nome, achados):
 def pedir_segredo(nome):
     s = getpass.getpass('Cole o Segredo de assinatura de "%s" (nao aparece na tela): ' % nome).strip()
     if not s.startswith("whsec_"):
-        fim('segredo invalido: ele comeca com whsec_ e fica no chat do Atendente > Configuracoes > Rotinas, na rotina "%s".' % nome)
+        fim('segredo invalido: ele comeca com whsec_ e fica em Fluxos de trabalho > abra o fluxo "%s" > Gatilho webhook > Segredo de assinatura.' % nome)
     return s
 
 
@@ -654,11 +666,11 @@ def main():
     except OSError:
         fim("nao achei %s. Rode o instalador primeiro." % CONF)
 
-    print("== 1/4 Rotinas do OpenBot")
+    print("== 1/4 Fluxos de trabalho do OpenBot")
     achados = enderecos()
     url_wa = pedir_endereco(ROTINA_WA, achados)
     url_pg = pedir_endereco(ROTINA_PG, achados)
-    print("   Os segredos ficam em openbot.run/app > chat do Atendente > Configuracoes > Rotinas > abra a rotina >")
+    print("   Os segredos ficam em openbot.run/app > Fluxos de trabalho > abra o fluxo > Gatilho webhook >")
     print('   "Segredo de assinatura" (se nao aparecer, clique no icone de girar para gerar outro).')
     seg_wa = pedir_segredo(ROTINA_WA)
     seg_pg = pedir_segredo(ROTINA_PG)
