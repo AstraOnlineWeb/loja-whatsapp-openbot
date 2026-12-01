@@ -99,9 +99,11 @@ Responda com uma lista curta contendo:
    WhatsApp" e qual é "Pagamento confirmado". Se a ferramenta não devolver a URL, diga que ela
    aparece na tela do fluxo, no Gatilho webhook.
 3. Este lembrete para o dono, que precisa fazer à mão o que você não consegue:
-   - **Segredos:** em **Fluxos de trabalho**, abrir cada fluxo ("Mensagens do WhatsApp" e
-     "Pagamento confirmado"), clicar no **Gatilho** webhook e copiar o **Endpoint** e o
-     **Segredo de assinatura** (o segredo aparece uma vez; o ícone de girar gera outro).
+   - **Criar os endpoints:** em **Fluxos de trabalho**, abrir cada fluxo ("Mensagens do
+     WhatsApp" e "Pagamento confirmado"), clicar no **Gatilho** webhook e, se aparecer o
+     botão **"Criar endpoint do webhook"**, clicar nele — a URL só existe depois disso.
+     Em seguida copiar o **Endpoint** e o **Segredo de assinatura** (o segredo aparece uma
+     vez; o ícone de girar gera outro).
    - **VPS:** rodar `sudo loja-conectar` e colar, para cada fluxo, o endpoint e o segredo.
      Esse comando cadastra os webhooks na AstraCalls e no Asaas e testa as ligações.
    - **Atendente:** abrir o chat do Atendente e, se houver uma pergunta inicial pendente,

@@ -73,9 +73,10 @@ chave do MCP.
 ## 5. Ligar os webhooks (um comando)
 
 No OpenBot, em **Fluxos de trabalho**, abra os fluxos "Mensagens do WhatsApp" e
-"Pagamento confirmado", clique no **Gatilho** webhook de cada um e copie o **Endpoint** e o
-**Segredo de assinatura** (o segredo começa com `whsec_`; se não aparecer, o ícone de girar
-gera outro). Depois, na VPS:
+"Pagamento confirmado", clique no **Gatilho** webhook de cada um e, se aparecer o botão
+**"Criar endpoint do webhook"**, clique nele (a URL só existe depois disso). Copie o
+**Endpoint** e o **Segredo de assinatura** (o segredo começa com `whsec_`; se não aparecer,
+o ícone de girar gera outro). Depois, na VPS:
 
 ```bash
 sudo loja-conectar
