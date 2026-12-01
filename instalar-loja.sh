@@ -144,8 +144,11 @@ PIXEOF
 cat > "$LAR/bin/asaas-relay" <<'RELAYEOF'
 #!/usr/bin/env python3
 """Recebe webhooks do Asaas, confere o token e repassa ao OpenBot assinado (Standard Webhooks).
-Uso: asaas-relay            -> sobe o servidor na porta 8787 (RELAY_BIND, padrao 127.0.0.1)
-     asaas-relay registrar  -> gera o token e cadastra o webhook no Asaas
+Tambem recebe uma copia dos eventos de mensagem da AstraCalls e, apos 25s de silencio no chat
+(debounce), manda um "chat.recheck" ao fluxo de mensagens do OpenBot, para repescar mensagens
+que o OpenBot descartou por estar ocupado (ignored: busy).
+Uso: asaas-relay            -> sobe o servidor em 127.0.0.1:8787 (ou RELAY_BIND)
+     asaas-relay registrar  -> gera o token e cadastra o webhook de pagamento no Asaas
      asaas-relay teste REF  -> envia um aviso de teste ao OpenBot (sem passar pelo Asaas)"""
 import sys, os, json, threading, hmac, hashlib, base64, secrets, time, uuid, urllib.request, urllib.error
 from datetime import datetime, timezone
@@ -162,13 +165,21 @@ try:
 except Exception:
     VISTOS = set()
 
+PENDENTES = {}            # telefone -> {"ultimo": ts, "etapa": 0}
+TRAVA_REP = threading.Lock()
+ESPERA1 = 25              # 1a repescagem apos 25s de silencio
+ESPERA2 = 90             # 2a repescagem apos 90s do ultimo evento
+
+
 def ler(nome):
     try:
         return open(os.path.join(DIR, nome)).read().strip()
     except Exception:
         return ""
 
+
 PUBLICO = ler("public_url")
+
 
 def log(msg):
     try:
@@ -177,14 +188,21 @@ def log(msg):
     except Exception:
         pass
 
-def repassar(dados):
-    url, segredo = ler("openbot_url"), ler("openbot_secret")
+
+def chave_hmac(segredo):
+    corpo = segredo.split("_", 1)[1] if segredo.startswith("whsec_") else segredo
+    return base64.b64decode(corpo)
+
+
+def entregar(url, segredo, payload):
+    """Envia um evento assinado (Standard Webhooks) a um endpoint do OpenBot."""
     if not url or not segredo:
-        return "openbot_url ou openbot_secret ausente"
-    corpo = json.dumps({"type": "payment.confirmed",
-                        "timestamp": datetime.now(timezone.utc).isoformat(timespec="seconds"),
-                        "data": dados}, ensure_ascii=False).encode()
-    chave = base64.b64decode(segredo.split("_", 1)[1] if segredo.startswith("whsec_") else segredo)
+        return "url ou segredo ausente"
+    corpo = json.dumps(payload, ensure_ascii=False).encode()
+    try:
+        chave = chave_hmac(segredo)
+    except Exception:
+        return "segredo invalido"
     mid, ts = "msg_" + uuid.uuid4().hex, str(int(time.time()))
     assin = base64.b64encode(hmac.new(chave, ("%s.%s." % (mid, ts)).encode() + corpo, hashlib.sha256).digest()).decode()
     req = urllib.request.Request(url, data=corpo, method="POST", headers={
@@ -197,25 +215,81 @@ def repassar(dados):
     except Exception as e:
         return "openbot ERRO %s" % e
 
+
+def repassar_pagamento(dados):
+    return entregar(ler("openbot_url"), ler("openbot_secret"), {
+        "type": "payment.confirmed",
+        "timestamp": datetime.now(timezone.utc).isoformat(timespec="seconds"),
+        "data": dados})
+
+
+def enviar_recheck(telefone):
+    r = entregar(ler("openbot_msg_url"), ler("openbot_msg_secret"), {
+        "type": "chat.recheck",
+        "timestamp": datetime.now(timezone.utc).isoformat(timespec="seconds"),
+        "data": {"telefone": telefone}})
+    log("recheck %s -> %s" % (telefone, r))
+
+
+def trabalhador_repescagem():
+    while True:
+        time.sleep(3)
+        agora = time.time()
+        disparar = []
+        with TRAVA_REP:
+            for tel, st in list(PENDENTES.items()):
+                silencio = agora - st["ultimo"]
+                if st["etapa"] == 0 and silencio >= ESPERA1:
+                    st["etapa"] = 1
+                    disparar.append(tel)
+                elif st["etapa"] == 1 and silencio >= ESPERA2:
+                    st["etapa"] = 2
+                    disparar.append(tel)
+                elif st["etapa"] >= 2:
+                    PENDENTES.pop(tel, None)
+        for tel in disparar:
+            enviar_recheck(tel)
+
+
+def marcar_mensagem(telefone):
+    with TRAVA_REP:
+        PENDENTES[telefone] = {"ultimo": time.time(), "etapa": 0}
+
+
 class H(BaseHTTPRequestHandler):
     def log_message(self, *a):
         pass
+
     def fim(self, cod):
         self.send_response(cod); self.send_header("Content-Length", "0"); self.end_headers()
+
+    def corpo(self):
+        n = int(self.headers.get("Content-Length", "0"))
+        if n > 200000:
+            return None
+        return self.rfile.read(n)
+
     def do_GET(self):
         self.fim(200 if self.path == "/ok" else 404)
+
     def do_POST(self):
-        if self.path != "/asaas":
-            return self.fim(404)
+        if self.path == "/asaas":
+            return self.asaas()
+        tok = ler("whatsapp_token")
+        if tok and self.path == "/whatsapp/" + tok:
+            return self.whatsapp()
+        return self.fim(404)
+
+    def asaas(self):
         esperado = ler("webhook_token")
         recebido = self.headers.get("asaas-access-token", "")
         if not esperado or not hmac.compare_digest(recebido.encode(), esperado.encode()):
             log("token invalido"); return self.fim(401)
+        b = self.corpo()
+        if b is None:
+            return self.fim(413)
         try:
-            n = int(self.headers.get("Content-Length", "0"))
-            if n > 200000:
-                return self.fim(413)
-            ev = json.loads(self.rfile.read(n))
+            ev = json.loads(b)
         except Exception:
             return self.fim(400)
         self.fim(200)
@@ -227,8 +301,8 @@ class H(BaseHTTPRequestHandler):
             if ref in VISTOS:
                 return log("repetido %s" % ref)
             VISTOS.add(ref)
-        r = repassar({"referencia": ref, "valor_reais": p.get("value"), "status": p.get("status"),
-                      "pagamento": p.get("id"), "evento": ev.get("event")})
+        r = repassar_pagamento({"referencia": ref, "valor_reais": p.get("value"), "status": p.get("status"),
+                                "pagamento": p.get("id"), "evento": ev.get("event")})
         log("%s %s -> %s" % (ev.get("event"), ref, r))
         if r.startswith("openbot 2"):
             with open(ARQ_VISTOS, "a") as f:
@@ -236,6 +310,37 @@ class H(BaseHTTPRequestHandler):
         else:
             with TRAVA:
                 VISTOS.discard(ref)
+
+    def whatsapp(self):
+        segredo = ler("whatsapp_secret")
+        b = self.corpo()
+        if b is None:
+            return self.fim(413)
+        mid = self.headers.get("webhook-id", "")
+        ts = self.headers.get("webhook-timestamp", "")
+        sig = self.headers.get("webhook-signature", "")
+        ok = False
+        if segredo and mid and ts and sig:
+            try:
+                esperado = "v1," + base64.b64encode(
+                    hmac.new(chave_hmac(segredo), ("%s.%s." % (mid, ts)).encode() + b, hashlib.sha256).digest()).decode()
+                ok = any(hmac.compare_digest(esperado, s.strip()) for s in sig.split())
+            except Exception:
+                ok = False
+        if not ok:
+            log("repescagem assinatura invalida"); return self.fim(401)
+        self.fim(202)
+        try:
+            ev = json.loads(b)
+        except Exception:
+            return
+        d = ev.get("data") or {}
+        if d.get("isGroup") or d.get("fromMe"):
+            return
+        tel = "".join(ch for ch in str(d.get("chatPhone") or "") if ch.isdigit())
+        if tel:
+            marcar_mensagem(tel)
+
 
 def registrar():
     chave = ler("key")
@@ -258,12 +363,15 @@ def registrar():
     except urllib.error.HTTPError as e:
         print(json.dumps({"ok": False, "erro": e.code, "detalhe": e.read().decode(errors="replace")[:300]}))
 
+
 if __name__ == "__main__":
     if len(sys.argv) >= 3 and sys.argv[1] == "registrar":
         registrar()
     elif len(sys.argv) >= 3 and sys.argv[1] == "teste":
-        print(repassar({"referencia": sys.argv[2], "valor_reais": 0, "status": "TESTE", "evento": "TESTE"}))
+        print(repassar_pagamento({"referencia": sys.argv[2], "valor_reais": 0, "status": "TESTE", "evento": "TESTE"}))
     else:
+        if ler("whatsapp_token") and ler("openbot_msg_url"):
+            threading.Thread(target=trabalhador_repescagem, daemon=True).start()
         ThreadingHTTPServer((os.environ.get("RELAY_BIND", "127.0.0.1"), 8787), H).serve_forever()
 RELAYEOF
 chmod 755 "$LAR/bin/pix" "$LAR/bin/asaas-relay"
@@ -565,7 +673,7 @@ cat > /usr/local/bin/loja-conectar <<'CONECTAREOF'
 """Liga os webhooks da loja de uma vez:
   AstraCalls -> OpenBot (mensagens do WhatsApp) e Asaas -> esta VPS -> OpenBot (pagamento).
 Os enderecos das rotinas sao lidos do OpenBot desta VPS; voce so cola os dois segredos."""
-import getpass, json, os, pwd, sqlite3, subprocess, sys, urllib.error, urllib.request
+import base64, getpass, json, os, pwd, secrets, sqlite3, subprocess, sys, urllib.error, urllib.request
 
 A = "/var/lib/openbot/.asaas"
 CONF = "/opt/loja/config.env"
@@ -574,6 +682,7 @@ API = "http://127.0.0.1:8080"
 ROTINA_WA = "Mensagens do WhatsApp"
 ROTINA_PG = "Pagamento confirmado"
 NOME_HOOK = "OpenBot Loja"
+NOME_REPESCA = "OpenBot Repescagem"
 
 
 def fim(msg):
@@ -645,7 +754,7 @@ def relay(*args):
     return (r.stdout or r.stderr).strip()
 
 
-def astracalls(chave, metodo, caminho, corpo=None):
+def astracalls(chave, metodo, caminho, corpo=None, fatal=True):
     req = urllib.request.Request(API + caminho, method=metodo,
         data=json.dumps(corpo).encode() if corpo is not None else None,
         headers={"X-API-Key": chave, "Content-Type": "application/json"})
@@ -653,8 +762,13 @@ def astracalls(chave, metodo, caminho, corpo=None):
         t = urllib.request.urlopen(req, timeout=40).read()
         return json.loads(t) if t.strip() else {}
     except urllib.error.HTTPError as e:
-        fim("a AstraCalls respondeu %s em %s: %s" % (e.code, caminho, e.read().decode(errors="replace")[:200]))
+        det = e.read().decode(errors="replace")[:200]
+        if not fatal:
+            return {"_erro": "%s %s" % (e.code, det)}
+        fim("a AstraCalls respondeu %s em %s: %s" % (e.code, caminho, det))
     except Exception as e:
+        if not fatal:
+            return {"_erro": str(e)}
         fim("nao consegui falar com a AstraCalls (%s). Confira com: sudo loja-status" % e)
 
 
@@ -727,6 +841,40 @@ def main():
             print("✅ Webhook de pagamento cadastrado no Asaas (%s)." % d.get("url"))
         else:
             fim("o Asaas nao aceitou o cadastro do webhook: %s" % (d.get("detalhe") or d or "sem resposta"))
+
+    print("\n== Repescagem (recupera mensagem que o OpenBot descartar por 'ocupado')")
+    gravar("openbot_msg_url", url_wa + "\n")
+    gravar("openbot_msg_secret", seg_wa)
+    dom = conf.get("DOMINIO", "")
+    if not dom:
+        print("⚠️  Sem DOMINIO no config; repescagem nao configurada.")
+    else:
+        try:
+            tok = open(os.path.join(A, "whatsapp_token")).read().strip()
+        except OSError:
+            tok = ""
+        tok = tok or secrets.token_urlsafe(24)
+        try:
+            seg = open(os.path.join(A, "whatsapp_secret")).read().strip()
+        except OSError:
+            seg = ""
+        seg = seg or ("whsec_" + base64.b64encode(secrets.token_bytes(24)).decode())
+        gravar("whatsapp_token", tok)
+        gravar("whatsapp_secret", seg)
+        url_rep = "https://%s/whatsapp/%s" % (dom, tok)
+        for x in astracalls(chave, "GET", base).get("webhooks", []):
+            if x.get("name") == NOME_REPESCA or x.get("url") == url_rep:
+                astracalls(chave, "DELETE", "%s/%s" % (base, x["id"]), fatal=False)
+        r = astracalls(chave, "POST", base, {"name": NOME_REPESCA, "url": url_rep, "secret": seg,
+            "events": ["message"], "ignoreGroups": True, "ignoreFromMe": True,
+            "signatureFormat": "standard-webhooks"}, fatal=False)
+        subprocess.run(["docker", "service", "update", "--force", "--quiet", "loja_relay"],
+                       capture_output=True, text=True)
+        if r.get("_erro"):
+            print("⚠️  Nao consegui cadastrar o 2o webhook na AstraCalls (%s)." % r["_erro"])
+            print("   A repescagem so funciona com ele. Se for limite de webhooks, apague um antigo e rode de novo.")
+        else:
+            print('✅ Repescagem ligada: 2o webhook "%s" na AstraCalls, recupera em ~25s.' % NOME_REPESCA)
 
     print("\nTudo ligado. No chat do Atendente, se houver pergunta inicial pendente, clique em Pular.")
     print("Depois mande \"oi\" para o numero da loja, de outro celular. Para conferir: sudo loja-status")
