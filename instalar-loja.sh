@@ -144,9 +144,12 @@ PIXEOF
 cat > "$LAR/bin/asaas-relay" <<'RELAYEOF'
 #!/usr/bin/env python3
 """Recebe webhooks do Asaas, confere o token e repassa ao OpenBot assinado (Standard Webhooks).
-Tambem recebe uma copia dos eventos de mensagem da AstraCalls e, apos 25s de silencio no chat
-(debounce), manda um "chat.recheck" ao fluxo de mensagens do OpenBot, para repescar mensagens
-que o OpenBot descartou por estar ocupado (ignored: busy).
+Tambem recebe uma copia dos eventos de mensagem da AstraCalls (inclusive as que a loja envia)
+e repesca o chat conforme quem falou por ultimo:
+ - cliente falou e o bot nao respondeu (descartou por "ocupado"): manda "chat.recheck" com
+   motivo "responder", para o OpenBot atender; tenta em ~30s e de novo em ~75s;
+ - bot falou e o cliente sumiu: manda "chat.recheck" com motivo "reengajar" ("voce ainda esta
+   ai?"), no maximo 2 vezes (em ~3min e ~10min), e para.
 Uso: asaas-relay            -> sobe o servidor em 127.0.0.1:8787 (ou RELAY_BIND)
      asaas-relay registrar  -> gera o token e cadastra o webhook de pagamento no Asaas
      asaas-relay teste REF  -> envia um aviso de teste ao OpenBot (sem passar pelo Asaas)"""
@@ -165,10 +168,12 @@ try:
 except Exception:
     VISTOS = set()
 
-PENDENTES = {}            # telefone -> {"ultimo": ts, "etapa": 0}
+# Estado por telefone: {"ultimo": ts, "quem": "cliente"|"bot", "etapa": int}.
+# "quem" = quem mandou a ultima mensagem do chat.
+PENDENTES = {}
 TRAVA_REP = threading.Lock()
-ESPERA1 = 25              # 1a repescagem apos 25s de silencio
-ESPERA2 = 90             # 2a repescagem apos 90s do ultimo evento
+RECUP = (30, 75)          # cliente sem resposta: recupera em 30s e de novo em 75s
+REENG = (180, 600)        # cliente sumiu apos o bot: reengaja em ~3min e ~10min (max 2)
 
 
 def ler(nome):
@@ -223,12 +228,12 @@ def repassar_pagamento(dados):
         "data": dados})
 
 
-def enviar_recheck(telefone):
+def enviar_recheck(telefone, motivo):
     r = entregar(ler("openbot_msg_url"), ler("openbot_msg_secret"), {
         "type": "chat.recheck",
         "timestamp": datetime.now(timezone.utc).isoformat(timespec="seconds"),
-        "data": {"telefone": telefone}})
-    log("recheck %s -> %s" % (telefone, r))
+        "data": {"telefone": telefone, "motivo": motivo}})
+    log("recheck %s %s -> %s" % (motivo, telefone, r))
 
 
 def trabalhador_repescagem():
@@ -238,22 +243,33 @@ def trabalhador_repescagem():
         disparar = []
         with TRAVA_REP:
             for tel, st in list(PENDENTES.items()):
-                silencio = agora - st["ultimo"]
-                if st["etapa"] == 0 and silencio >= ESPERA1:
-                    st["etapa"] = 1
-                    disparar.append(tel)
-                elif st["etapa"] == 1 and silencio >= ESPERA2:
-                    st["etapa"] = 2
-                    disparar.append(tel)
-                elif st["etapa"] >= 2:
-                    PENDENTES.pop(tel, None)
-        for tel in disparar:
-            enviar_recheck(tel)
+                # cliente falou por ultimo -> recupera; bot falou por ultimo -> reengaja
+                if st["quem"] == "cliente":
+                    limites, motivo = RECUP, "responder"
+                else:
+                    limites, motivo = REENG, "reengajar"
+                if st["etapa"] >= len(limites):
+                    PENDENTES.pop(tel, None)   # esgotou as tentativas desta fase
+                    continue
+                if agora - st["ultimo"] >= limites[st["etapa"]]:
+                    st["etapa"] += 1
+                    disparar.append((tel, motivo))
+        for tel, motivo in disparar:
+            enviar_recheck(tel, motivo)
 
 
-def marcar_mensagem(telefone):
+def registrar_evento(telefone, do_bot):
+    """Marca a ultima mensagem do chat. Cliente (do_bot=False) reinicia a espera e devolve o
+    orcamento de reengajamento. Resposta nossa (do_bot=True) cancela a recuperacao; e, se o bot
+    acabou de responder o cliente (fase cliente->bot), tambem devolve o orcamento de reengajamento."""
     with TRAVA_REP:
-        PENDENTES[telefone] = {"ultimo": time.time(), "etapa": 0}
+        st = PENDENTES.get(telefone)
+        if not do_bot:
+            PENDENTES[telefone] = {"ultimo": time.time(), "quem": "cliente", "etapa": 0}
+        else:
+            # um reengajamento nosso (bot->bot) nao zera a etapa, para nao repetir sem fim
+            etapa = 0 if (st is None or st.get("quem") == "cliente") else st.get("etapa", 0)
+            PENDENTES[telefone] = {"ultimo": time.time(), "quem": "bot", "etapa": etapa}
 
 
 class H(BaseHTTPRequestHandler):
@@ -335,11 +351,11 @@ class H(BaseHTTPRequestHandler):
         except Exception:
             return
         d = ev.get("data") or {}
-        if d.get("isGroup") or d.get("fromMe"):
+        if d.get("isGroup"):
             return
         tel = "".join(ch for ch in str(d.get("chatPhone") or "") if ch.isdigit())
         if tel:
-            marcar_mensagem(tel)
+            registrar_evento(tel, bool(d.get("fromMe")))
 
 
 def registrar():
@@ -842,12 +858,13 @@ def main():
         else:
             fim("o Asaas nao aceitou o cadastro do webhook: %s" % (d.get("detalhe") or d or "sem resposta"))
 
-    # Repescagem: DESLIGADA por padrao. Ela re-cutuca o chat e, enquanto se espera o cliente
-    # confirmar, o agente reenvia o resumo (duplicatas). So faz sentido com o OpenBot em
-    # 1 turno por vez. Para ligar: rode "sudo REPESCAGEM=1 loja-conectar".
-    if os.environ.get("REPESCAGEM") != "1":
-        print("\n(Repescagem desligada. Para ligar: sudo REPESCAGEM=1 loja-conectar)")
-        # garante que nao sobrou repescagem de uma execucao anterior
+    # Repescagem: LIGADA por padrao. Recupera mensagem que o OpenBot descartar por "ocupado"
+    # e, se o cliente sumir depois da nossa ultima mensagem, reengaja ("voce ainda esta ai?")
+    # ate 2 vezes. O 2o webhook manda ao relay tambem as mensagens que a loja envia
+    # (ignoreFromMe=False), para o relay saber quem falou por ultimo. Para desligar de vez:
+    # rode "sudo REPESCAGEM=0 loja-conectar".
+    if os.environ.get("REPESCAGEM") == "0":
+        print("\n(Repescagem desligada a pedido. Para religar: sudo loja-conectar)")
         for x in astracalls(chave, "GET", base).get("webhooks", []):
             if x.get("name") == NOME_REPESCA:
                 astracalls(chave, "DELETE", "%s/%s" % (base, x["id"]), fatal=False)
@@ -859,43 +876,40 @@ def main():
         if apagou:
             subprocess.run(["docker", "service", "update", "--force", "--quiet", "loja_relay"],
                            capture_output=True, text=True)
-        dom = None
     else:
-        print("\n== Repescagem (recupera mensagem que o OpenBot descartar por 'ocupado')")
+        print("\n== Repescagem (recupera mensagem descartada e reengaja cliente que sumiu)")
         gravar("openbot_msg_url", url_wa + "\n")
         gravar("openbot_msg_secret", seg_wa)
         dom = conf.get("DOMINIO", "")
-    if dom is None:
-        pass
-    elif not dom:
-        print("⚠️  Sem DOMINIO no config; repescagem nao configurada.")
-    else:
-        try:
-            tok = open(os.path.join(A, "whatsapp_token")).read().strip()
-        except OSError:
-            tok = ""
-        tok = tok or secrets.token_urlsafe(24)
-        try:
-            seg = open(os.path.join(A, "whatsapp_secret")).read().strip()
-        except OSError:
-            seg = ""
-        seg = seg or ("whsec_" + base64.b64encode(secrets.token_bytes(24)).decode())
-        gravar("whatsapp_token", tok)
-        gravar("whatsapp_secret", seg)
-        url_rep = "https://%s/whatsapp/%s" % (dom, tok)
-        for x in astracalls(chave, "GET", base).get("webhooks", []):
-            if x.get("name") == NOME_REPESCA or x.get("url") == url_rep:
-                astracalls(chave, "DELETE", "%s/%s" % (base, x["id"]), fatal=False)
-        r = astracalls(chave, "POST", base, {"name": NOME_REPESCA, "url": url_rep, "secret": seg,
-            "events": ["message"], "ignoreGroups": True, "ignoreFromMe": True,
-            "signatureFormat": "standard-webhooks"}, fatal=False)
-        subprocess.run(["docker", "service", "update", "--force", "--quiet", "loja_relay"],
-                       capture_output=True, text=True)
-        if r.get("_erro"):
-            print("⚠️  Nao consegui cadastrar o 2o webhook na AstraCalls (%s)." % r["_erro"])
-            print("   A repescagem so funciona com ele. Se for limite de webhooks, apague um antigo e rode de novo.")
+        if not dom:
+            print("⚠️  Sem DOMINIO no config; repescagem nao configurada.")
         else:
-            print('✅ Repescagem ligada: 2o webhook "%s" na AstraCalls, recupera em ~25s.' % NOME_REPESCA)
+            try:
+                tok = open(os.path.join(A, "whatsapp_token")).read().strip()
+            except OSError:
+                tok = ""
+            tok = tok or secrets.token_urlsafe(24)
+            try:
+                seg = open(os.path.join(A, "whatsapp_secret")).read().strip()
+            except OSError:
+                seg = ""
+            seg = seg or ("whsec_" + base64.b64encode(secrets.token_bytes(24)).decode())
+            gravar("whatsapp_token", tok)
+            gravar("whatsapp_secret", seg)
+            url_rep = "https://%s/whatsapp/%s" % (dom, tok)
+            for x in astracalls(chave, "GET", base).get("webhooks", []):
+                if x.get("name") == NOME_REPESCA or x.get("url") == url_rep:
+                    astracalls(chave, "DELETE", "%s/%s" % (base, x["id"]), fatal=False)
+            r = astracalls(chave, "POST", base, {"name": NOME_REPESCA, "url": url_rep, "secret": seg,
+                "events": ["message"], "ignoreGroups": True, "ignoreFromMe": False,
+                "signatureFormat": "standard-webhooks"}, fatal=False)
+            subprocess.run(["docker", "service", "update", "--force", "--quiet", "loja_relay"],
+                           capture_output=True, text=True)
+            if r.get("_erro"):
+                print("⚠️  Nao consegui cadastrar o 2o webhook na AstraCalls (%s)." % r["_erro"])
+                print("   A repescagem so funciona com ele. Se for limite de webhooks, apague um antigo e rode de novo.")
+            else:
+                print('✅ Repescagem ligada: 2o webhook "%s" na AstraCalls.' % NOME_REPESCA)
 
     print("\nTudo ligado. No chat do Atendente, se houver pergunta inicial pendente, clique em Pular.")
     print("Depois mande \"oi\" para o numero da loja, de outro celular. Para conferir: sudo loja-status")
